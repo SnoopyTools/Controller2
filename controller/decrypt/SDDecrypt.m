@@ -636,12 +636,18 @@ static void sd_launch_app(NSString *bundleID) {
 }
 
 static RemoteCall *sd_attach(NSString *execName) {
-    for (int i = 0; i < 20; i++) {   // ~10s
-        RemoteCall *rc = [[RemoteCall alloc] initWithProcess:execName useMigFilterBypass:NO];
-        if (rc) {
-            // sanity: a zero-arg remote call should return a plausible count
-            uint64_t n = rcall(rc, (void *)&_dyld_image_count, NULL, 0, "_dyld_image_count");
-            if (n > 0 && n < 4096) return rc;
+    const char *nm = execName.UTF8String;
+    for (int i = 0; i < 60; i++) {   // ~30s
+        if (procbyname(nm)) {        // only try once the target is actually running
+            for (int bypass = 0; bypass < 2; bypass++) {
+                RemoteCall *rc = [[RemoteCall alloc] initWithProcess:execName
+                                                  useMigFilterBypass:(bypass == 1)];
+                if (rc) {
+                    // sanity: a zero-arg remote call should return a plausible count
+                    uint64_t n = rcall(rc, (void *)&_dyld_image_count, NULL, 0, "_dyld_image_count");
+                    if (n > 0 && n < 8192) return rc;
+                }
+            }
         }
         usleep(500 * 1000);
     }
@@ -696,7 +702,10 @@ NSString *SDDecryptApp(NSString *bundlePath, NSString *bundleID, NSString *outDi
         sd_launch_app(bundleID);
         RemoteCall *rc = sd_attach(execName);
         if (!rc) {
-            sd_err(@"couldn't attach to %@ (is it allowed to launch?)", execName);
+            if (procbyname(execName.UTF8String))
+                sd_err(@"%@ is running but attach failed — it may be too hardened to inject into.", execName);
+            else
+                sd_err(@"%@ didn't come up. Keep it and controller open, don't lock the screen, and try again.", execName);
             sd_rm_tree(work.fileSystemRepresentation);
             return nil;
         }
