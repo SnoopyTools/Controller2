@@ -1048,3 +1048,29 @@ private func exploitSignalName(_ ret: Int32) -> String {
 
 
 
+
+// MARK: - App Decrypt
+extension controllermgr {
+    var decryptOutputDir: String { NSHomeDirectory() + "/Documents/Decrypted" }
+
+    func decryptApp(bundlePath: String, bundleID: String,
+                    log: @escaping (String, Bool) -> Void,
+                    progress: @escaping (Int, Int, Int) -> Void,
+                    completion: @escaping (String?, Int, Int) -> Void) {
+        DispatchQueue.global(qos: .userInitiated).async {
+            guard ds_is_ready() else {
+                DispatchQueue.main.async {
+                    log("Kernel exploit is not ready. Run it first.", true)
+                    completion(nil, 0, 0)
+                }
+                return
+            }
+            var dec: Int32 = 0, fail: Int32 = 0
+            let ipa = SDDecryptApp(bundlePath, bundleID, self.decryptOutputDir, &dec, &fail,
+                { line, err in DispatchQueue.main.async { log(line, err) } },
+                { phase, done, total in
+                    DispatchQueue.main.async { progress(Int(phase), Int(done), Int(total)) } })
+            DispatchQueue.main.async { completion(ipa, Int(dec), Int(fail)) }
+        }
+    }
+}
