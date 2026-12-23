@@ -544,27 +544,75 @@ static id sd_default_workspace(void) {
     #pragma clang diagnostic pop
 }
 
-NSArray<NSDictionary *> *SDListUserApps(void) {
-    NSMutableArray *result = [NSMutableArray array];
-    id workspace = sd_default_workspace();
-    if (!workspace) return result;
-    SEL allSel = NSSelectorFromString(@"allApplications");
-    if (![workspace respondsToSelector:allSel]) return result;
+// Safe performSelector returning an object, nil if unsupported.
+static id sd_call0(id obj, NSString *name) {
+    if (!obj) return nil;
+    SEL s = NSSelectorFromString(name);
+    if (![obj respondsToSelector:s]) return nil;
     #pragma clang diagnostic push
     #pragma clang diagnostic ignored "-Warc-performSelector-leaks"
-    NSArray *apps = [workspace performSelector:allSel];
+    return [obj performSelector:s];
     #pragma clang diagnostic pop
-    for (id proxy in apps) {
-        NSString *type = [proxy valueForKey:@"applicationType"];
-        if (![type isEqualToString:@"User"]) continue;
-        NSString *bid = [proxy valueForKey:@"applicationIdentifier"];
-        NSURL *url = [proxy valueForKey:@"bundleURL"];
-        NSString *name = [proxy valueForKey:@"localizedName"];
-        if (!bid || !url) continue;
-        [result addObject:@{ @"name": name ?: bid,
-                             @"bundleID": bid,
-                             @"path": url.path ?: @"" }];
+}
+
+static NSString *sd_str(id v) { return [v isKindOfClass:[NSString class]] ? v : nil; }
+
+// Fallback: enumerate installed .app bundles directly (needs the exploit's
+// filesystem access). Adds any not already present (keyed by bundle id).
+static void sd_scan_bundle_dir(NSMutableArray *out, NSMutableSet *seen) {
+    NSFileManager *fm = NSFileManager.defaultManager;
+    NSString *root = @SD_BUNDLE_ROOT;
+    NSArray *uuids = [fm contentsOfDirectoryAtPath:root error:nil];
+    for (NSString *uuid in uuids) {
+        if ([uuid hasPrefix:@"."]) continue;
+        NSString *dir = [root stringByAppendingPathComponent:uuid];
+        for (NSString *item in [fm contentsOfDirectoryAtPath:dir error:nil]) {
+            if (![item.pathExtension isEqualToString:@"app"]) continue;
+            NSString *path = [dir stringByAppendingPathComponent:item];
+            NSDictionary *info = [NSDictionary dictionaryWithContentsOfFile:
+                                  [path stringByAppendingPathComponent:@"Info.plist"]];
+            if (!info) continue;
+            NSString *bid = sd_str(info[@"CFBundleIdentifier"]);
+            if (!bid || [seen containsObject:bid]) continue;
+            NSString *name = sd_str(info[@"CFBundleDisplayName"])
+                           ?: sd_str(info[@"CFBundleName"])
+                           ?: item.stringByDeletingPathExtension;
+            [seen addObject:bid];
+            [out addObject:@{ @"name": name, @"bundleID": bid, @"path": path }];
+        }
     }
+}
+
+NSArray<NSDictionary *> *SDListUserApps(void) {
+    NSMutableArray *result = [NSMutableArray array];
+    NSMutableSet *seen = [NSMutableSet set];
+
+    // Primary: LSApplicationWorkspace (via performSelector, not KVC — on iOS 18
+    // KVC on these proxies often returns nil and silently drops every app).
+    id workspace = sd_default_workspace();
+    if (workspace) {
+        id apps = sd_call0(workspace, @"allApplications");
+        if (![apps isKindOfClass:[NSArray class]] || [apps count] == 0)
+            apps = sd_call0(workspace, @"allInstalledApplications");
+        if ([apps isKindOfClass:[NSArray class]]) {
+            for (id proxy in (NSArray *)apps) {
+                NSString *type = sd_str(sd_call0(proxy, @"applicationType"));
+                if ([type isEqualToString:@"System"] || [type isEqualToString:@"Internal"]) continue;
+                NSString *bid = sd_str(sd_call0(proxy, @"applicationIdentifier"))
+                              ?: sd_str(sd_call0(proxy, @"bundleIdentifier"));
+                id urlObj = sd_call0(proxy, @"bundleURL");
+                NSString *path = [urlObj isKindOfClass:[NSURL class]] ? [(NSURL *)urlObj path] : nil;
+                NSString *name = sd_str(sd_call0(proxy, @"localizedName"));
+                if (!bid || !path || [seen containsObject:bid]) continue;
+                [seen addObject:bid];
+                [result addObject:@{ @"name": name ?: bid, @"bundleID": bid, @"path": path }];
+            }
+        }
+    }
+
+    // Fallback / supplement: direct filesystem scan.
+    sd_scan_bundle_dir(result, seen);
+
     [result sortUsingComparator:^NSComparisonResult(NSDictionary *a, NSDictionary *b) {
         return [a[@"name"] localizedCaseInsensitiveCompare:b[@"name"]];
     }];

@@ -38,23 +38,37 @@ struct AppDecryptView: View {
                         .listRowBackground(Color.clear)
                 }
             }
-            Section {
-                ForEach(filtered) { app in
-                    NavigationLink {
-                        AppDecryptDetailView(app: app).environmentObject(mgr)
-                    } label: {
-                        VStack(alignment: .leading, spacing: 2) {
-                            Text(app.name).font(.body)
-                            Text(app.bundleID).font(.caption).foregroundColor(.secondary)
-                        }
+            if filtered.isEmpty {
+                Section {
+                    VStack(alignment: .leading, spacing: 6) {
+                        Text("No apps found").font(.headline)
+                        Text(mgr.dsready
+                             ? "Pull down to refresh. If it stays empty, the app list couldn't be read."
+                             : "Run the kernel exploit first, then pull down to refresh.")
+                            .font(.caption).foregroundColor(.secondary)
                     }
-                    .disabled(!mgr.dsready)
+                    .padding(.vertical, 6)
                 }
-            } header: {
-                Text("\(filtered.count) apps")
+            } else {
+                Section {
+                    ForEach(filtered) { app in
+                        NavigationLink {
+                            AppDecryptDetailView(app: app).environmentObject(mgr)
+                        } label: {
+                            VStack(alignment: .leading, spacing: 2) {
+                                Text(app.name).font(.body)
+                                Text(app.bundleID).font(.caption).foregroundColor(.secondary)
+                            }
+                        }
+                        .disabled(!mgr.dsready)
+                    }
+                } header: {
+                    Text("\(filtered.count) apps")
+                }
             }
         }
         .searchable(text: $search, prompt: "Search name or bundle ID")
+        .refreshable { load() }
         .navigationTitle("App Decrypt")
         .navigationBarTitleDisplayMode(.large)
         .onAppear(perform: load)
