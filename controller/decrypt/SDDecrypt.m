@@ -561,7 +561,7 @@ static NSString *sd_str(id v) { return [v isKindOfClass:[NSString class]] ? v : 
 // filesystem access). Adds any not already present (keyed by bundle id).
 static void sd_scan_bundle_dir(NSMutableArray *out, NSMutableSet *seen) {
     NSFileManager *fm = NSFileManager.defaultManager;
-    NSString *root = @SD_BUNDLE_ROOT;
+    NSString *root = @"/var/containers/Bundle/Application";
     NSArray *uuids = [fm contentsOfDirectoryAtPath:root error:nil];
     for (NSString *uuid in uuids) {
         if ([uuid hasPrefix:@"."]) continue;
