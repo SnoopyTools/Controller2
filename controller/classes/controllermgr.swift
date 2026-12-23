@@ -1053,32 +1053,17 @@ private func exploitSignalName(_ ret: Int32) -> String {
 extension controllermgr {
     var decryptOutputDir: String { NSHomeDirectory() + "/Documents/Decrypted" }
 
+    // The app is already running (the view launched it); we just read its memory
+    // through the kernel, which works while it sits backgrounded.
     func decryptApp(bundlePath: String, bundleID: String,
                     log: @escaping (String, Bool) -> Void,
                     progress: @escaping (Int, Int, Int) -> Void,
                     completion: @escaping (String?, Int, Int) -> Void) {
-        // Launching the target app foregrounds it and would otherwise suspend
-        // controller, so the attach/read never runs. Keep controller alive with
-        // the audio keepalive + a background-task assertion for the duration.
-        let app = UIApplication.shared
-        let startedKA = !kaenabled
-        if startedKA { toggleka() }
-        var bgTask = UIBackgroundTaskIdentifier.invalid
-        bgTask = app.beginBackgroundTask(withName: "AppDecrypt") {
-            if bgTask != .invalid { app.endBackgroundTask(bgTask); bgTask = .invalid }
-        }
-
-        func finish(_ ipa: String?, _ dec: Int, _ fail: Int) {
-            if bgTask != .invalid { app.endBackgroundTask(bgTask); bgTask = .invalid }
-            if startedKA { toggleka() }   // restore keepalive to its prior state
-            completion(ipa, dec, fail)
-        }
-
         DispatchQueue.global(qos: .userInitiated).async {
             guard ds_is_ready() else {
                 DispatchQueue.main.async {
                     log("Kernel exploit is not ready. Run it first.", true)
-                    finish(nil, 0, 0)
+                    completion(nil, 0, 0)
                 }
                 return
             }
@@ -1087,7 +1072,7 @@ extension controllermgr {
                 { line, err in DispatchQueue.main.async { log(line, err) } },
                 { phase, done, total in
                     DispatchQueue.main.async { progress(Int(phase), Int(done), Int(total)) } })
-            DispatchQueue.main.async { finish(ipa, Int(dec), Int(fail)) }
+            DispatchQueue.main.async { completion(ipa, Int(dec), Int(fail)) }
         }
     }
 }

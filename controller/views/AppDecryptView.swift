@@ -2,8 +2,10 @@
 //  AppDecryptView.swift
 //  controller
 //
-//  Lists your installed App Store apps and decrypts the selected one into an
-//  IPA (in Documents/Decrypted) using the kernel exploit already in this app.
+//  Lists installed App Store apps and decrypts the selected one into an IPA.
+//  Mirrors Lara's flow: needs the sandbox escape, launches the app, and finishes
+//  the decrypt when you switch back to controller (reading the still-running
+//  app's memory through the kernel).
 //
 
 import SwiftUI
@@ -14,6 +16,7 @@ struct DecryptApp: Identifiable {
     let name: String
     let bundleID: String
     let path: String
+    let executable: String
 }
 
 struct AppDecryptView: View {
@@ -29,25 +32,25 @@ struct AppDecryptView: View {
         }
     }
 
+    var ready: Bool { mgr.dsready && mgr.sbxready }
+
     var body: some View {
         List {
-            if !mgr.dsready {
+            if !ready {
                 Section {
-                    RequiresKernelBanner(feature: "App Decrypt")
-                        .listRowInsets(EdgeInsets())
-                        .listRowBackground(Color.clear)
+                    VStack(alignment: .leading, spacing: 4) {
+                        Text("Not ready").font(.headline)
+                        Text(!mgr.dsready
+                             ? "Run the kernel exploit first."
+                             : "Run the sandbox escape first (Root tab).")
+                            .font(.caption).foregroundColor(.secondary)
+                    }.padding(.vertical, 4)
                 }
             }
             if filtered.isEmpty {
                 Section {
-                    VStack(alignment: .leading, spacing: 6) {
-                        Text("No apps found").font(.headline)
-                        Text(mgr.dsready
-                             ? "Pull down to refresh. If it stays empty, the app list couldn't be read."
-                             : "Run the kernel exploit first, then pull down to refresh.")
-                            .font(.caption).foregroundColor(.secondary)
-                    }
-                    .padding(.vertical, 6)
+                    Text(ready ? "No apps found. Pull down to refresh." : "Waiting…")
+                        .font(.caption).foregroundColor(.secondary)
                 }
             } else {
                 Section {
@@ -60,7 +63,7 @@ struct AppDecryptView: View {
                                 Text(app.bundleID).font(.caption).foregroundColor(.secondary)
                             }
                         }
-                        .disabled(!mgr.dsready)
+                        .disabled(!ready)
                     }
                 } header: {
                     Text("\(filtered.count) apps")
@@ -78,9 +81,10 @@ struct AppDecryptView: View {
         let raw = SDListUserApps()
         apps = raw.compactMap { dict in
             guard let bid = dict["bundleID"] as? String,
-                  let path = dict["path"] as? String else { return nil }
+                  let path = dict["path"] as? String,
+                  let exec = dict["exec"] as? String else { return nil }
             let name = (dict["name"] as? String) ?? bid
-            return DecryptApp(id: bid, name: name, bundleID: bid, path: path)
+            return DecryptApp(id: bid, name: name, bundleID: bid, path: path, executable: exec)
         }
     }
 }
@@ -90,6 +94,7 @@ struct AppDecryptDetailView: View {
     let app: DecryptApp
 
     @State private var running = false
+    @State private var pending = false
     @State private var phase = ""
     @State private var fraction: Double = 0
     @State private var logText = ""
@@ -105,14 +110,14 @@ struct AppDecryptDetailView: View {
                 }
 
                 Button(action: start) {
-                    Text(running ? "Decrypting…" : (ipaPath == nil ? "Decrypt to IPA" : "Decrypt again"))
+                    Text(running ? "Working…" : (ipaPath == nil ? "Decrypt to IPA" : "Decrypt again"))
                         .frame(maxWidth: .infinity)
                         .padding()
-                        .background(mgr.dsready && !running ? Color.purple : Color.gray.opacity(0.4))
+                        .background(mgr.dsready && mgr.sbxready && !running ? Color.purple : Color.gray.opacity(0.4))
                         .foregroundColor(.white)
                         .cornerRadius(12)
                 }
-                .disabled(!mgr.dsready || running)
+                .disabled(!(mgr.dsready && mgr.sbxready) || running)
 
                 if let ipa = ipaPath {
                     Button {
@@ -143,36 +148,56 @@ struct AppDecryptDetailView: View {
         }
         .navigationTitle(app.name)
         .navigationBarTitleDisplayMode(.inline)
+        .onReceive(NotificationCenter.default.publisher(for: UIApplication.didBecomeActiveNotification)) { _ in
+            guard pending else { return }
+            pending = false
+            let pid = find_process_pid(app.executable)
+            if pid > 0 {
+                runDecrypt()
+            } else {
+                running = false
+                append("\(app.name) isn't running. Open it, then come back and tap Decrypt again.")
+                phase = "App not running"
+            }
+        }
     }
-
-    // Uses the shared ShareSheet defined in LogsView.swift.
 
     func append(_ line: String) {
         logText += (logText.isEmpty ? "" : "\n") + line
     }
 
     func start() {
+        guard mgr.dsready else { append("Run the kernel exploit first."); return }
+        guard mgr.sbxready else { append("Run the sandbox escape first (Root tab)."); return }
         running = true
         logText = ""
         fraction = 0
         ipaPath = nil
-        let phaseNames = ["Copying app…", "Decrypting binaries…", "Packing IPA…"]
+        phase = "Launching \(app.name)…"
+        append("Opening \(app.name) — when it appears, switch back here and it'll finish automatically.")
+        _ = launch_app(app.bundleID)
+        pending = true
+    }
+
+    func runDecrypt() {
+        let phaseNames = ["Copying app…", "Decrypting…", "Packing IPA…"]
         mgr.decryptApp(bundlePath: app.path, bundleID: app.bundleID,
             log: { line, _ in append(line) },
             progress: { ph, done, total in
                 phase = ph >= 0 && ph < phaseNames.count ? phaseNames[ph] : "Working…"
                 if total > 0 {
-                    let base = ph == 0 ? 0.0 : (ph == 1 ? 0.15 : 0.55)
-                    let span = ph == 0 ? 0.15 : (ph == 1 ? 0.40 : 0.45)
+                    let base = ph == 0 ? 0.0 : (ph == 1 ? 0.1 : 0.7)
+                    let span = ph == 0 ? 0.1 : (ph == 1 ? 0.6 : 0.3)
                     fraction = base + span * Double(done) / Double(total)
                 }
             },
-            completion: { ipa, dec, _ in
+            completion: { ipa, _, _ in
                 running = false
                 ipaPath = ipa
                 fraction = ipa == nil ? 0 : 1
-                phase = ipa == nil ? "Failed — check the log" : "Done — \(dec) binaries decrypted"
+                phase = ipa == nil ? "Failed — check the log" : "Done"
             })
     }
 }
 
+// ShareSheet is defined in LogsView.swift.

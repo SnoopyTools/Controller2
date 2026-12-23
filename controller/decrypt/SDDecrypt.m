@@ -2,17 +2,14 @@
 //  SDDecrypt.m
 //  controller
 //
-//  See SDDecrypt.h. Mach-O parsing and the IPA (zip) writer are ported from
-//  SnoopDecrypt (same author). The only new part is where the decrypted bytes
-//  come from: instead of mremap_encrypted locally, we attach RemoteCall to the
-//  launched target app and read its in-memory, already-decrypted __TEXT.
+//  App Decrypt: copies the bundle, decrypts the main executable by reading its
+//  __TEXT out of the running process through the kernel (Lara's tested decrypt
+//  engine, kexploit/decrypt.m — no injection), and repacks an IPA.
 //
 
 #import "SDDecrypt.h"
 #import <UIKit/UIKit.h>
-#import <mach-o/dyld.h>
 #import <sys/stat.h>
-#import <sys/mman.h>
 #import <dirent.h>
 #import <fcntl.h>
 #import <unistd.h>
@@ -20,13 +17,11 @@
 #import <limits.h>
 #import <zlib.h>
 
-#import "darksword.h"       // ds_is_ready
-#import "utils.h"           // crashproc
-#import "RemoteCall.h"      // RemoteCall
-#import "vm.h"              // vmmapiterateentries
+#import "darksword.h"   // ds_is_ready
+#import "decrypt.h"     // decrypt_app, set_log_callback, set_progress_callback
 
 // ------------------------------------------------------------------ //
-// Logging                                                            //
+// Logging / progress                                                 //
 // ------------------------------------------------------------------ //
 
 static SDDecryptLog g_log;
@@ -47,8 +42,12 @@ static void sd_err(NSString *fmt, ...) {
 }
 static void sd_phase(int phase) { if (g_progress) g_progress(phase, g_done, g_total); }
 
+// decrypt.m routes its logs/progress through these C trampolines.
+static void sd_dc_log(const char *m) { if (m) sd_out(@"%s", m); }
+static void sd_dc_prog(double p) { g_done = (int)(p * 100); g_total = 100; sd_phase(1); }
+
 // ------------------------------------------------------------------ //
-// Path & file helpers (ported from sd_engine.c)                      //
+// Path & file helpers                                                //
 // ------------------------------------------------------------------ //
 
 static int sd_join(char *out, size_t n, const char *a, const char *b) {
@@ -128,106 +127,24 @@ static int sd_copy_tree(const char *src, const char *dst) {
     return 0;
 }
 
-// ------------------------------------------------------------------ //
-// Mach-O parsing (ported from sd_engine.c)                           //
-// ------------------------------------------------------------------ //
-
-#define MH_MAGIC32   0xfeedfaceu
-#define MH_MAGIC64   0xfeedfacfu
-#define FAT_MAGIC32  0xcafebabeu
-#define FAT_MAGIC64  0xcafebabfu
-#define LC_ENC32     0x21u
-#define LC_ENC64     0x2cu
-#define SD_MAX_SLICES 16
-
-static uint32_t rd32(const uint8_t *p) { uint32_t v; memcpy(&v, p, 4); return v; }
-static void     wr32(uint8_t *p, uint32_t v) { memcpy(p, &v, 4); }
-static uint32_t rbe32(const uint8_t *p) {
-    return (uint32_t)p[0] << 24 | (uint32_t)p[1] << 16 | (uint32_t)p[2] << 8 | p[3];
-}
-static uint64_t rbe64(const uint8_t *p) { return (uint64_t)rbe32(p) << 32 | rbe32(p + 4); }
-
-typedef struct { uint64_t off, size; } SDSlice;
-
-typedef struct {
-    int found;
-    uint64_t cmd_off;
-    uint32_t cryptoff, cryptsize, cryptid;
-    uint32_t cputype, cpusubtype;
-} SDEnc;
-
-static int sd_list_slices(const uint8_t *m, size_t len, SDSlice *out, int max) {
-    if (len < 32) return 0;
-    uint32_t be = rbe32(m);
-    if (be == FAT_MAGIC32 || be == FAT_MAGIC64) {
-        uint32_t n = rbe32(m + 4);
-        if (n == 0 || n > (uint32_t)max) return 0;
-        size_t esz = be == FAT_MAGIC32 ? 20 : 32;
-        if (8 + (uint64_t)n * esz > len) return 0;
-        for (uint32_t i = 0; i < n; i++) {
-            const uint8_t *a = m + 8 + i * esz;
-            uint64_t off = be == FAT_MAGIC32 ? rbe32(a + 8)  : rbe64(a + 8);
-            uint64_t sz  = be == FAT_MAGIC32 ? rbe32(a + 12) : rbe64(a + 16);
-            if (off + sz > len || off + sz < off) return -1;
-            out[i].off = off; out[i].size = sz;
-        }
-        return (int)n;
+static int sd_count_entries(const char *path) {
+    struct stat st;
+    if (lstat(path, &st)) return 0;
+    int n = 1;
+    if (!S_ISDIR(st.st_mode)) return n;
+    DIR *d = opendir(path);
+    if (!d) return n;
+    struct dirent *e; char c[PATH_MAX];
+    while ((e = readdir(d))) {
+        if (!strcmp(e->d_name, ".") || !strcmp(e->d_name, "..")) continue;
+        if (sd_join(c, sizeof c, path, e->d_name) == 0) n += sd_count_entries(c);
     }
-    uint32_t le = rd32(m);
-    if (le == MH_MAGIC64 || le == MH_MAGIC32) { out[0].off = 0; out[0].size = len; return 1; }
-    return 0;
-}
-
-static int sd_slice_enc(const uint8_t *m, SDSlice s, SDEnc *e) {
-    memset(e, 0, sizeof *e);
-    if (s.size < 32) return -1;
-    const uint8_t *h = m + s.off;
-    uint32_t magic = rd32(h);
-    size_t hsz;
-    if (magic == MH_MAGIC64) hsz = 32;
-    else if (magic == MH_MAGIC32) hsz = 28;
-    else return -1;
-    e->cputype = rd32(h + 4);
-    e->cpusubtype = rd32(h + 8);
-    uint32_t ncmds = rd32(h + 16), sizeofcmds = rd32(h + 20);
-    uint64_t end = hsz + (uint64_t)sizeofcmds;
-    if (end > s.size) return -1;
-    uint64_t p = hsz;
-    for (uint32_t i = 0; i < ncmds; i++) {
-        if (p + 8 > end) return -1;
-        uint32_t cmd = rd32(h + p), csz = rd32(h + p + 4);
-        if (csz < 8 || p + csz > end) return -1;
-        if ((cmd == LC_ENC32 || cmd == LC_ENC64) && csz >= 20) {
-            e->found = 1;
-            e->cmd_off = s.off + p;
-            e->cryptoff = rd32(h + p + 8);
-            e->cryptsize = rd32(h + p + 12);
-            e->cryptid = rd32(h + p + 16);
-            if ((uint64_t)e->cryptoff + e->cryptsize > s.size) return -1;
-            return 0;
-        }
-        p += csz;
-    }
-    return 0;
-}
-
-static const char *sd_cpu_name(uint32_t t, uint32_t st) {
-    if (t == 0x0100000c) return (st & 0xff) == 2 ? "arm64e" : "arm64";
-    if (t == 12) return "armv7";
-    return "cpu?";
-}
-
-static int sd_is_macho(const char *path) {
-    int fd = open(path, O_RDONLY);
-    if (fd < 0) return 0;
-    uint8_t b[4]; ssize_t n = read(fd, b, 4); close(fd);
-    if (n != 4) return 0;
-    uint32_t le = rd32(b), be = rbe32(b);
-    return le == MH_MAGIC64 || le == MH_MAGIC32 || be == FAT_MAGIC32 || be == FAT_MAGIC64;
+    closedir(d);
+    return n;
 }
 
 // ------------------------------------------------------------------ //
-// ZIP (IPA) writer (ported from sd_engine.c)                         //
+// ZIP (IPA) writer: deflate or store, ZIP64 end records               //
 // ------------------------------------------------------------------ //
 
 typedef struct {
@@ -388,168 +305,6 @@ static int zip_finish(Zip *z) {
     return ferror(z->f) ? -1 : 0;
 }
 
-static int sd_count_entries(const char *path) {
-    struct stat st;
-    if (lstat(path, &st)) return 0;
-    int n = 1;
-    if (!S_ISDIR(st.st_mode)) return n;
-    DIR *d = opendir(path);
-    if (!d) return n;
-    struct dirent *e; char c[PATH_MAX];
-    while ((e = readdir(d))) {
-        if (!strcmp(e->d_name, ".") || !strcmp(e->d_name, "..")) continue;
-        if (sd_join(c, sizeof c, path, e->d_name) == 0) n += sd_count_entries(c);
-    }
-    closedir(d);
-    return n;
-}
-
-// ------------------------------------------------------------------ //
-// Find the target's loaded Mach-O images by walking its VM map        //
-// ------------------------------------------------------------------ //
-//
-// The toolbox's remote function-call (thread hijack) path is unreliable, so we
-// don't use it. Instead we walk the target's vm_map through the kernel (read
-// only) to find each loaded image, then read headers/bytes with remoteRead,
-// which maps the target's pages via shared memory (no injection).
-//
-// Returned dict: key -> @{ @"base", @"ct", @"cst" }. Key is the CFBundleExecutable
-// for the main binary (MH_EXECUTE), or the dylib's install-name last component
-// for frameworks/dylibs (MH_DYLIB).
-
-#define SD_LC_ENCRYPTION_INFO_64 0x2Cu
-#define SD_LC_ID_DYLIB           0x0Du
-#define SD_MH_EXECUTE            0x2u
-
-static NSDictionary *sd_find_images(RemoteCall *rc, NSString *execName) {
-    NSMutableDictionary *map = [NSMutableDictionary dictionary];
-    uint64_t proc = procbyname(execName.UTF8String);
-    if (!proc) { sd_err(@"couldn't find %@'s process for the memory walk", execName); return map; }
-    uint64_t task = taskbyproc(proc);
-    uint64_t vmmap = task ? task_get_vm_map(task) : 0;
-    if (!vmmap) { sd_err(@"couldn't get %@'s memory map", execName); return map; }
-
-    __block int machoCount = 0, encCount = 0, readOK = 0;
-    vmmapiterateentries(vmmap, ^(uint64_t start, uint64_t end, uint64_t entry, BOOL *stop) {
-        (void)entry;
-        uint64_t len = end - start;
-        if (len < 32) return;
-        if (len > 0x4000) len = 0x4000;
-        uint8_t hdr[0x4000];
-        if (![rc remoteRead:start to:hdr size:len]) return;
-        readOK++;
-        if (rd32(hdr) != MH_MAGIC64) return;
-        machoCount++;
-        uint32_t cputype = rd32(hdr + 4), cpusub = rd32(hdr + 8);
-        uint32_t filetype = rd32(hdr + 12), ncmds = rd32(hdr + 16);
-        uint64_t p = 32;
-        NSString *installName = nil;
-        BOOL enc = NO;
-        for (uint32_t i = 0; i < ncmds && p + 8 <= len; i++) {
-            uint32_t cmd = rd32(hdr + p), csz = rd32(hdr + p + 4);
-            if (csz < 8 || p + csz > len) break;
-            if (cmd == SD_LC_ENCRYPTION_INFO_64 && csz >= 20) {
-                if (rd32(hdr + p + 16) != 0) enc = YES;         // cryptid
-            } else if (cmd == SD_LC_ID_DYLIB && csz > 24) {
-                uint32_t nameoff = rd32(hdr + p + 8);
-                if (nameoff >= 8 && p + nameoff < len) {
-                    const char *s = (const char *)(hdr + p + nameoff);
-                    size_t maxs = (size_t)(len - (p + nameoff));
-                    installName = [[NSString alloc] initWithBytes:s length:strnlen(s, maxs)
-                                                         encoding:NSUTF8StringEncoding];
-                }
-            }
-            p += csz;
-        }
-        if (!enc) return;
-        encCount++;
-        NSDictionary *rec = @{ @"base": @(start), @"ct": @(cputype), @"cst": @(cpusub) };
-        if (filetype == SD_MH_EXECUTE) map[execName] = rec;
-        else if (installName.length) map[installName.lastPathComponent] = rec;
-    });
-
-    if (readOK == 0) sd_err(@"couldn't read %@'s memory (shared-memory mapping failed)", execName);
-    else sd_out(@"memory map: %d Mach-O images, %d encrypted", machoCount, encCount);
-    return map;
-}
-
-// ------------------------------------------------------------------ //
-// Decrypt one file in the copied bundle, in place                    //
-// ------------------------------------------------------------------ //
-
-static void sd_decrypt_file(const char *copied, NSString *relKey, NSDictionary *img,
-                            RemoteCall *rc, int *decrypted, int *plain, int *failed) {
-    if (!sd_is_macho(copied)) return;
-
-    int fd = open(copied, O_RDWR);
-    if (fd < 0) { sd_err(@"can't open %@", relKey); (*failed)++; return; }
-    struct stat st;
-    if (fstat(fd, &st) || st.st_size < 32) { close(fd); return; }
-    uint8_t *m = mmap(NULL, (size_t)st.st_size, PROT_READ | PROT_WRITE, MAP_SHARED, fd, 0);
-    if (m == MAP_FAILED) { close(fd); sd_err(@"mmap failed for %@", relKey); (*failed)++; return; }
-
-    SDSlice sl[SD_MAX_SLICES];
-    int ns = sd_list_slices(m, (size_t)st.st_size, sl, SD_MAX_SLICES);
-    if (ns <= 0) { munmap(m, (size_t)st.st_size); close(fd); return; }
-
-    uint64_t base = [img[@"base"] unsignedLongLongValue];
-    uint32_t ict = [img[@"ct"] unsignedIntValue];
-    uint32_t icst = [img[@"cst"] unsignedIntValue];
-
-    int touched = 0;
-    for (int i = 0; i < ns; i++) {
-        SDEnc e;
-        if (sd_slice_enc(m, sl[i], &e)) continue;
-        if (!e.found || e.cryptid == 0) continue;
-        // Only the slice matching the running process's arch is in memory.
-        if (e.cputype != ict || (e.cpusubtype & 0xff) != (icst & 0xff)) continue;
-
-        uint64_t src = base + e.cryptoff;
-        uint8_t *dst = m + sl[i].off + e.cryptoff;
-        uint32_t left = e.cryptsize, off = 0;
-        int ok = 1;
-        while (left) {
-            uint32_t chunk = left > (1u << 20) ? (1u << 20) : left;
-            if (![rc remoteRead:src + off to:dst + off size:chunk]) { ok = 0; break; }
-            off += chunk; left -= chunk;
-        }
-        if (!ok) {
-            sd_err(@"FAILED %@ [%s]: remote read error", relKey, sd_cpu_name(e.cputype, e.cpusubtype));
-            (*failed)++;
-            continue;
-        }
-        wr32(m + e.cmd_off + 16, 0);   // cryptid = 0
-        touched = 1;
-        sd_out(@"decrypted %@ [%s]", relKey, sd_cpu_name(e.cputype, e.cpusubtype));
-    }
-    msync(m, (size_t)st.st_size, MS_SYNC);
-    munmap(m, (size_t)st.st_size);
-    close(fd);
-
-    if (touched) (*decrypted)++;
-    else (*plain)++;
-    g_done++;
-    sd_phase(1);
-}
-
-// Recursively collect encrypted machos (relative key -> copied path).
-static void sd_collect(const char *copiedRoot, const char *dir, NSString *rel,
-                       NSMutableDictionary *out) {
-    DIR *d = opendir(dir);
-    if (!d) return;
-    struct dirent *e; char child[PATH_MAX];
-    while ((e = readdir(d))) {
-        if (!strcmp(e->d_name, ".") || !strcmp(e->d_name, "..")) continue;
-        if (sd_join(child, sizeof child, dir, e->d_name)) continue;
-        NSString *crel = rel.length ? [rel stringByAppendingPathComponent:@(e->d_name)] : @(e->d_name);
-        struct stat st;
-        if (lstat(child, &st)) continue;
-        if (S_ISDIR(st.st_mode)) sd_collect(copiedRoot, child, crel, out);
-        else if (S_ISREG(st.st_mode) && sd_is_macho(child)) out[crel] = @(child);
-    }
-    closedir(d);
-}
-
 // ------------------------------------------------------------------ //
 // App listing                                                        //
 // ------------------------------------------------------------------ //
@@ -565,7 +320,6 @@ static id sd_default_workspace(void) {
     #pragma clang diagnostic pop
 }
 
-// Safe performSelector returning an object, nil if unsupported.
 static id sd_call0(id obj, NSString *name) {
     if (!obj) return nil;
     SEL s = NSSelectorFromString(name);
@@ -578,8 +332,6 @@ static id sd_call0(id obj, NSString *name) {
 
 static NSString *sd_str(id v) { return [v isKindOfClass:[NSString class]] ? v : nil; }
 
-// Fallback: enumerate installed .app bundles directly (needs the exploit's
-// filesystem access). Adds any not already present (keyed by bundle id).
 static void sd_scan_bundle_dir(NSMutableArray *out, NSMutableSet *seen) {
     NSFileManager *fm = NSFileManager.defaultManager;
     NSString *root = @"/var/containers/Bundle/Application";
@@ -594,12 +346,13 @@ static void sd_scan_bundle_dir(NSMutableArray *out, NSMutableSet *seen) {
                                   [path stringByAppendingPathComponent:@"Info.plist"]];
             if (!info) continue;
             NSString *bid = sd_str(info[@"CFBundleIdentifier"]);
-            if (!bid || [seen containsObject:bid]) continue;
+            NSString *exec = sd_str(info[@"CFBundleExecutable"]);
+            if (!bid || !exec || [seen containsObject:bid]) continue;
             NSString *name = sd_str(info[@"CFBundleDisplayName"])
                            ?: sd_str(info[@"CFBundleName"])
                            ?: item.stringByDeletingPathExtension;
             [seen addObject:bid];
-            [out addObject:@{ @"name": name, @"bundleID": bid, @"path": path }];
+            [out addObject:@{ @"name": name, @"bundleID": bid, @"path": path, @"exec": exec }];
         }
     }
 }
@@ -608,8 +361,6 @@ NSArray<NSDictionary *> *SDListUserApps(void) {
     NSMutableArray *result = [NSMutableArray array];
     NSMutableSet *seen = [NSMutableSet set];
 
-    // Primary: LSApplicationWorkspace (via performSelector, not KVC — on iOS 18
-    // KVC on these proxies often returns nil and silently drops every app).
     id workspace = sd_default_workspace();
     if (workspace) {
         id apps = sd_call0(workspace, @"allApplications");
@@ -625,13 +376,16 @@ NSArray<NSDictionary *> *SDListUserApps(void) {
                 NSString *path = [urlObj isKindOfClass:[NSURL class]] ? [(NSURL *)urlObj path] : nil;
                 NSString *name = sd_str(sd_call0(proxy, @"localizedName"));
                 if (!bid || !path || [seen containsObject:bid]) continue;
+                NSDictionary *info = [NSDictionary dictionaryWithContentsOfFile:
+                                      [path stringByAppendingPathComponent:@"Info.plist"]];
+                NSString *exec = sd_str(info[@"CFBundleExecutable"]);
+                if (!exec) continue;
                 [seen addObject:bid];
-                [result addObject:@{ @"name": name ?: bid, @"bundleID": bid, @"path": path }];
+                [result addObject:@{ @"name": name ?: bid, @"bundleID": bid, @"path": path, @"exec": exec }];
             }
         }
     }
 
-    // Fallback / supplement: direct filesystem scan.
     sd_scan_bundle_dir(result, seen);
 
     [result sortUsingComparator:^NSComparisonResult(NSDictionary *a, NSDictionary *b) {
@@ -641,40 +395,7 @@ NSArray<NSDictionary *> *SDListUserApps(void) {
 }
 
 // ------------------------------------------------------------------ //
-// Launch + attach                                                    //
-// ------------------------------------------------------------------ //
-
-static void sd_launch_app(NSString *bundleID) {
-    id workspace = sd_default_workspace();
-    if (!workspace) return;
-    SEL sel = NSSelectorFromString(@"openApplicationWithBundleID:");
-    if ([workspace respondsToSelector:sel]) {
-        #pragma clang diagnostic push
-        #pragma clang diagnostic ignored "-Warc-performSelector-leaks"
-        [workspace performSelector:sel withObject:bundleID];
-        #pragma clang diagnostic pop
-    }
-}
-
-static RemoteCall *sd_attach(NSString *execName) {
-    const char *nm = execName.UTF8String;
-    for (int i = 0; i < 60; i++) {   // ~30s
-        if (procbyname(nm)) {        // only try once the target is actually running
-            for (int bypass = 0; bypass < 2; bypass++) {
-                RemoteCall *rc = [[RemoteCall alloc] initWithProcess:execName
-                                                  useMigFilterBypass:(bypass == 1)];
-                // Reads use shared-memory page mapping, not function calls, so a
-                // non-nil instance is enough — we validate by reading memory next.
-                if (rc) return rc;
-            }
-        }
-        usleep(500 * 1000);
-    }
-    return nil;
-}
-
-// ------------------------------------------------------------------ //
-// Public entry                                                       //
+// Public entry — app must already be running (launched by the UI)     //
 // ------------------------------------------------------------------ //
 
 NSString *SDDecryptApp(NSString *bundlePath, NSString *bundleID, NSString *outDir,
@@ -711,51 +432,31 @@ NSString *SDDecryptApp(NSString *bundlePath, NSString *bundleID, NSString *outDi
 
         // 1. copy bundle
         sd_out(@"Copying %@…", appName);
-        sd_phase(0);
+        g_done = g_total = 0; sd_phase(0);
         if (sd_copy_tree(bundlePath.fileSystemRepresentation, dstApp.fileSystemRepresentation)) {
             sd_err(@"copying the app failed"); sd_rm_tree(work.fileSystemRepresentation); return nil;
         }
 
-        // 2. launch + attach
-        sd_out(@"Launching %@…", execName);
-        sd_launch_app(bundleID);
-        RemoteCall *rc = sd_attach(execName);
-        if (!rc) {
-            if (procbyname(execName.UTF8String))
-                sd_err(@"%@ is running but attach failed — it may be too hardened to inject into.", execName);
-            else
-                sd_err(@"%@ didn't come up. Keep it and controller open, don't lock the screen, and try again.", execName);
+        // 2. decrypt the main executable in place (reads the running process's
+        //    memory via the kernel; the app must already be running).
+        sd_out(@"Decrypting %@…", execName);
+        g_done = 0; g_total = 100; sd_phase(1);
+        NSString *mainBin = [dstApp stringByAppendingPathComponent:execName];
+        set_log_callback(sd_dc_log);
+        set_progress_callback(sd_dc_prog);
+        int r = decrypt_app(dstApp.fileSystemRepresentation, execName.UTF8String, mainBin.fileSystemRepresentation);
+        set_log_callback(NULL);
+        set_progress_callback(NULL);
+        if (r != 0) {
+            sd_err(@"decryption failed — make sure %@ is open and the sandbox escape has been run.", execName);
             sd_rm_tree(work.fileSystemRepresentation);
+            if (failed) *failed = 1;
             return nil;
         }
+        if (decrypted) *decrypted = 1;
+        sd_out(@"decrypted %@", execName);
 
-        NSDictionary *images = sd_find_images(rc, execName);
-        if (images.count == 0) {
-            sd_err(@"found no encrypted binaries in %@'s memory — nothing to decrypt.", execName);
-            sd_rm_tree(work.fileSystemRepresentation);
-            return nil;
-        }
-
-        // 3. decrypt each encrypted macho that is loaded in the target
-        sd_out(@"Decrypting binaries…");
-        NSMutableDictionary *machos = [NSMutableDictionary dictionary];
-        sd_collect(dstApp.fileSystemRepresentation, dstApp.fileSystemRepresentation, @"", machos);
-        g_done = 0; g_total = (int)machos.count; sd_phase(1);
-
-        int dec = 0, plain = 0, fail = 0, skipped = 0;
-        for (NSString *rel in machos) {
-            // Main binary matches by exec name; frameworks/dylibs by file name.
-            NSString *key = [rel isEqualToString:execName] ? execName : rel.lastPathComponent;
-            NSDictionary *img = images[key];
-            if (!img) { skipped++; g_done++; sd_phase(1); continue; }  // not loaded (e.g. appex)
-            const char *cp = [machos[rel] fileSystemRepresentation];
-            sd_decrypt_file(cp, rel, img, rc, &dec, &plain, &fail);
-        }
-        if (skipped) sd_out(@"%d binaries not loaded in the app process, left as-is (e.g. extensions)", skipped);
-
-        crashproc(execName.UTF8String);   // close the app we launched for reading
-
-        // 4. pack IPA
+        // 3. pack IPA
         sd_out(@"Packing IPA…");
         g_done = 0; g_total = sd_count_entries(payload.fileSystemRepresentation); sd_phase(2);
         Zip z; memset(&z, 0, sizeof z); z.level = 6;
@@ -780,10 +481,6 @@ NSString *SDDecryptApp(NSString *bundlePath, NSString *bundleID, NSString *outDi
         }
         sd_rm_tree(work.fileSystemRepresentation);
 
-        if (decrypted) *decrypted = dec;
-        if (failed) *failed = fail;
-        sd_out(@"%d binaries: %d decrypted, %d not encrypted, %d failed",
-               (int)machos.count, dec, plain, fail);
         if (outPath) sd_out(@"Done: %@", outPath);
         return outPath;
     }

@@ -19,6 +19,7 @@
 #import "ExploitGuard.h"
 #import "root.h"
 #import "ppldebug.h"
+#import "decrypt.h"
 #import "decrypt/SDDecrypt.h"
 
 // Root management
