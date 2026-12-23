@@ -23,6 +23,7 @@
 #import "darksword.h"       // ds_is_ready
 #import "utils.h"           // crashproc
 #import "RemoteCall.h"      // RemoteCall
+#import "vm.h"              // vmmapiterateentries
 
 // ------------------------------------------------------------------ //
 // Logging                                                            //
@@ -404,51 +405,71 @@ static int sd_count_entries(const char *path) {
 }
 
 // ------------------------------------------------------------------ //
-// RemoteCall glue: enumerate the target's loaded images              //
+// Find the target's loaded Mach-O images by walking its VM map        //
 // ------------------------------------------------------------------ //
 //
-// Shared-cache libraries sit at the same address in every process on a boot,
-// so &_dyld_image_count etc. are valid function pointers in the target too.
-// _dyld_get_image_header returns the in-memory __TEXT base; the file's
-// encrypted region [cryptoff, cryptoff+cryptsize) lives at base+cryptoff.
+// The toolbox's remote function-call (thread hijack) path is unreliable, so we
+// don't use it. Instead we walk the target's vm_map through the kernel (read
+// only) to find each loaded image, then read headers/bytes with remoteRead,
+// which maps the target's pages via shared memory (no injection).
+//
+// Returned dict: key -> @{ @"base", @"ct", @"cst" }. Key is the CFBundleExecutable
+// for the main binary (MH_EXECUTE), or the dylib's install-name last component
+// for frameworks/dylibs (MH_DYLIB).
 
-static uint64_t rcall(RemoteCall *rc, void *fn, uint64_t *args, NSUInteger argc, const char *name) {
-    return (uint64_t)[rc doRemoteCallStableWithTimeout:8 functionName:(char *)name
-                                       functionPointer:fn args:args argCount:argc];
-}
+#define SD_LC_ENCRYPTION_INFO_64 0x2Cu
+#define SD_LC_ID_DYLIB           0x0Du
+#define SD_MH_EXECUTE            0x2u
 
-static NSString *remote_cstr(RemoteCall *rc, uint64_t addr) {
-    if (!addr) return nil;
-    char buf[1025]; size_t off = 0; BOOL nul = NO;
-    while (off < 1024 && !nul) {
-        size_t chunk = 64; if (off + chunk > 1024) chunk = 1024 - off;
-        if (![rc remoteRead:addr + off to:buf + off size:chunk]) break;
-        for (size_t i = 0; i < chunk; i++) if (buf[off + i] == 0) { nul = YES; break; }
-        off += chunk;
-    }
-    buf[off < 1024 ? off : 1024] = 0;
-    return nul ? [NSString stringWithUTF8String:buf] : nil;
-}
-
-// key: path after the last ".app/"; value: @{ @"base":header, @"ct":cputype, @"cst":cpusubtype }
-static NSDictionary *remote_image_map(RemoteCall *rc) {
+static NSDictionary *sd_find_images(RemoteCall *rc, NSString *execName) {
     NSMutableDictionary *map = [NSMutableDictionary dictionary];
-    uint64_t n = rcall(rc, (void *)&_dyld_image_count, NULL, 0, "_dyld_image_count");
-    if (!n || n > 4096) { sd_err(@"image enumeration failed (count=%llu)", n); return map; }
-    for (uint32_t i = 0; i < (uint32_t)n; i++) {
-        uint64_t a1[1] = { i };
-        uint64_t hdr = rcall(rc, (void *)&_dyld_get_image_header, a1, 1, "_dyld_get_image_header");
-        uint64_t namep = rcall(rc, (void *)&_dyld_get_image_name, a1, 1, "_dyld_get_image_name");
-        if (!hdr || !namep) continue;
-        NSString *name = remote_cstr(rc, namep);
-        if (!name) continue;
-        NSRange r = [name rangeOfString:@".app/" options:NSBackwardsSearch];
-        if (r.location == NSNotFound) continue;
-        NSString *key = [name substringFromIndex:r.location + r.length];
-        uint8_t mh[12];
-        if (![rc remoteRead:hdr to:mh size:sizeof mh]) continue;
-        map[key] = @{ @"base": @(hdr), @"ct": @(rd32(mh + 4)), @"cst": @(rd32(mh + 8)) };
-    }
+    uint64_t proc = procbyname(execName.UTF8String);
+    if (!proc) { sd_err(@"couldn't find %@'s process for the memory walk", execName); return map; }
+    uint64_t task = taskbyproc(proc);
+    uint64_t vmmap = task ? task_get_vm_map(task) : 0;
+    if (!vmmap) { sd_err(@"couldn't get %@'s memory map", execName); return map; }
+
+    __block int machoCount = 0, encCount = 0, readOK = 0;
+    vmmapiterateentries(vmmap, ^(uint64_t start, uint64_t end, uint64_t entry, BOOL *stop) {
+        (void)entry;
+        uint64_t len = end - start;
+        if (len < 32) return;
+        if (len > 0x4000) len = 0x4000;
+        uint8_t hdr[0x4000];
+        if (![rc remoteRead:start to:hdr size:len]) return;
+        readOK++;
+        if (rd32(hdr) != MH_MAGIC64) return;
+        machoCount++;
+        uint32_t cputype = rd32(hdr + 4), cpusub = rd32(hdr + 8);
+        uint32_t filetype = rd32(hdr + 12), ncmds = rd32(hdr + 16);
+        uint64_t p = 32;
+        NSString *installName = nil;
+        BOOL enc = NO;
+        for (uint32_t i = 0; i < ncmds && p + 8 <= len; i++) {
+            uint32_t cmd = rd32(hdr + p), csz = rd32(hdr + p + 4);
+            if (csz < 8 || p + csz > len) break;
+            if (cmd == SD_LC_ENCRYPTION_INFO_64 && csz >= 20) {
+                if (rd32(hdr + p + 16) != 0) enc = YES;         // cryptid
+            } else if (cmd == SD_LC_ID_DYLIB && csz > 24) {
+                uint32_t nameoff = rd32(hdr + p + 8);
+                if (nameoff >= 8 && p + nameoff < len) {
+                    const char *s = (const char *)(hdr + p + nameoff);
+                    size_t maxs = (size_t)(len - (p + nameoff));
+                    installName = [[NSString alloc] initWithBytes:s length:strnlen(s, maxs)
+                                                         encoding:NSUTF8StringEncoding];
+                }
+            }
+            p += csz;
+        }
+        if (!enc) return;
+        encCount++;
+        NSDictionary *rec = @{ @"base": @(start), @"ct": @(cputype), @"cst": @(cpusub) };
+        if (filetype == SD_MH_EXECUTE) map[execName] = rec;
+        else if (installName.length) map[installName.lastPathComponent] = rec;
+    });
+
+    if (readOK == 0) sd_err(@"couldn't read %@'s memory (shared-memory mapping failed)", execName);
+    else sd_out(@"memory map: %d Mach-O images, %d encrypted", machoCount, encCount);
     return map;
 }
 
@@ -642,11 +663,9 @@ static RemoteCall *sd_attach(NSString *execName) {
             for (int bypass = 0; bypass < 2; bypass++) {
                 RemoteCall *rc = [[RemoteCall alloc] initWithProcess:execName
                                                   useMigFilterBypass:(bypass == 1)];
-                if (rc) {
-                    // sanity: a zero-arg remote call should return a plausible count
-                    uint64_t n = rcall(rc, (void *)&_dyld_image_count, NULL, 0, "_dyld_image_count");
-                    if (n > 0 && n < 8192) return rc;
-                }
+                // Reads use shared-memory page mapping, not function calls, so a
+                // non-nil instance is enough — we validate by reading memory next.
+                if (rc) return rc;
             }
         }
         usleep(500 * 1000);
@@ -710,9 +729,9 @@ NSString *SDDecryptApp(NSString *bundlePath, NSString *bundleID, NSString *outDi
             return nil;
         }
 
-        NSDictionary *images = remote_image_map(rc);
+        NSDictionary *images = sd_find_images(rc, execName);
         if (images.count == 0) {
-            sd_err(@"no loaded images found in target");
+            sd_err(@"found no encrypted binaries in %@'s memory — nothing to decrypt.", execName);
             sd_rm_tree(work.fileSystemRepresentation);
             return nil;
         }
@@ -725,7 +744,9 @@ NSString *SDDecryptApp(NSString *bundlePath, NSString *bundleID, NSString *outDi
 
         int dec = 0, plain = 0, fail = 0, skipped = 0;
         for (NSString *rel in machos) {
-            NSDictionary *img = images[rel];
+            // Main binary matches by exec name; frameworks/dylibs by file name.
+            NSString *key = [rel isEqualToString:execName] ? execName : rel.lastPathComponent;
+            NSDictionary *img = images[key];
             if (!img) { skipped++; g_done++; sd_phase(1); continue; }  // not loaded (e.g. appex)
             const char *cp = [machos[rel] fileSystemRepresentation];
             sd_decrypt_file(cp, rel, img, rc, &dec, &plain, &fail);
