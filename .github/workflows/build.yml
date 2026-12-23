@@ -33,7 +33,17 @@ jobs:
         run: xcodebuild -version
 
       - name: Install ldid
-        run: brew install ldid
+        run: |
+          curl -fL "https://github.com/ProcursusTeam/ldid/releases/latest/download/ldid_macosx_$(uname -m)" -o /tmp/ldid
+          chmod +x /tmp/ldid
+          sudo mv /tmp/ldid /usr/local/bin/ldid
+          which ldid
+
+      - name: Generate Xcode project (XcodeGen, no brew)
+        run: |
+          curl -fL https://github.com/yonaskolb/XcodeGen/releases/latest/download/xcodegen.zip -o /tmp/xcodegen.zip
+          unzip -q /tmp/xcodegen.zip -d /tmp/xcodegen
+          /tmp/xcodegen/xcodegen/bin/xcodegen generate
 
       - name: Build Archive (unsigned)
         run: |
