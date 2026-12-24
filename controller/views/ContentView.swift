@@ -18,11 +18,11 @@
                   }
                   .tag(taboptions.home)
 
-              IPAInstallerView()
+              FilesView()
                   .tabItem {
-                      Label("Installer", systemImage: "arrow.down.app.fill")
+                      Label("Files", systemImage: "folder.fill")
                   }
-                  .tag(taboptions.installer)
+                  .tag(taboptions.files)
 
               RootManagerView()
                   .tabItem {

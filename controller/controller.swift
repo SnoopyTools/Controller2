@@ -7,7 +7,7 @@ import SwiftUI
 import UniformTypeIdentifiers
 
 enum taboptions {
-    case home, installer, root, tools, logs
+    case home, files, root, tools, logs
 }
 
 let g_isunsupported: Bool = isunsupported()
