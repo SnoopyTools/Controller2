@@ -1,48 +1,25 @@
 //
-  //  ContentView.swift
-  //  controller
-  //
+//  ContentView.swift
+//  controller
+//
 
-  import SwiftUI
+import SwiftUI
 
-  struct ContentView: View {
-      @EnvironmentObject private var mgr: controllermgr
-      @State private var selectedTab: taboptions = .home
-      @State private var showSettings = false
+struct ContentView: View {
+    @EnvironmentObject private var mgr: controllermgr
+    @State private var didAutoSelfRoot = false
 
-      var body: some View {
-          TabView(selection: $selectedTab) {
-              HomeView()
-                  .tabItem {
-                      Label("Home", systemImage: "house.fill")
-                  }
-                  .tag(taboptions.home)
-
-              FilesView()
-                  .tabItem {
-                      Label("Files", systemImage: "folder.fill")
-                  }
-                  .tag(taboptions.files)
-
-              RootManagerView()
-                  .tabItem {
-                      Label("Root", systemImage: "shield.lefthalf.filled")
-                  }
-                  .tag(taboptions.root)
-
-              ToolsView()
-                  .tabItem {
-                      Label("Tools", systemImage: "wrench.and.screwdriver.fill")
-                  }
-                  .tag(taboptions.tools)
-
-              LogsView()
-                  .tabItem {
-                      Label("Logs", systemImage: "terminal.fill")
-                  }
-                  .tag(taboptions.logs)
-          }
-          .accentColor(.purple)
-      }
-  }
-  
+    var body: some View {
+        // The app now opens straight into the file browser. The exploit chain
+        // is kicked off at launch (see controller.swift); as soon as the
+        // sandbox escape succeeds we grant ourselves root automatically — the
+        // job the old Home/Root tabs used to do by hand.
+        FilesView()
+            .environmentObject(mgr)
+            .onChange(of: mgr.sbxready) { _, ready in
+                guard ready, !didAutoSelfRoot else { return }
+                didAutoSelfRoot = true
+                mgr.grantSelfRoot { _ in }
+            }
+    }
+}

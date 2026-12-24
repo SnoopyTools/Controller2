@@ -65,6 +65,13 @@ struct controller: App {
                         offsets_init()
                         mgr.hasOffsets = true
                         globallogger.log("[OK] offsets initialised")
+
+                        // Auto-run the exploit chain on launch (exploit → VFS →
+                        // sandbox escape). Self-root is granted by ContentView
+                        // once the sandbox escape lands. Replaces the old manual
+                        // Home/Root buttons.
+                        globallogger.log("[AUTOBOOT] Auto-running exploit + self root…")
+                        mgr.runExploit()
                     } else {
                         globallogger.log("[WARN] Skipping offsets init — device/iOS not supported")
                     }

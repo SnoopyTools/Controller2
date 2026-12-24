@@ -2,10 +2,9 @@
 //  FilesView.swift
 //  controller
 //
-//  A filesystem browser. With the sandbox escape active the standard file
-//  APIs reach the whole device, so this behaves like a lightweight Filza:
-//  roam anywhere, inspect/preview files, share them out, and do basic
-//  housekeeping (rename / new folder / delete).
+//  The app's main screen: a filesystem browser. With the sandbox escape /
+//  self-root active (granted automatically at launch) the standard file APIs
+//  reach the whole device, so this behaves like a lightweight, modern Filza.
 //
 
 import SwiftUI
@@ -57,7 +56,7 @@ private enum FileKind {
         case .video:   return .indigo
         case .plist:   return .teal
         case .code:    return .cyan
-        case .other:   return .gray
+        case .other:   return Color(white: 0.6)
         }
     }
 }
@@ -94,7 +93,6 @@ private enum FS {
                                 kind: FileKind.of(path: full, isDir: isDir),
                                 symlink: isSym))
         }
-        // folders first, then alphabetical (case-insensitive)
         return items.sorted {
             if $0.isDir != $1.isDir { return $0.isDir && !$1.isDir }
             return $0.name.localizedCaseInsensitiveCompare($1.name) == .orderedAscending
@@ -114,6 +112,16 @@ private enum FS {
     }
 }
 
+// MARK: - Palette
+
+private enum Pal {
+    static let bg = Color.black
+    static let card = Color(white: 0.11)
+    static let cardHi = Color(white: 0.15)
+    static let stroke = Color.white.opacity(0.07)
+    static let accent = Color.purple
+}
+
 // MARK: - Tab root
 
 struct FilesView: View {
@@ -124,6 +132,7 @@ struct FilesView: View {
             DirectoryView(path: "/", title: "Files", isRoot: true)
                 .environmentObject(mgr)
         }
+        .tint(Pal.accent)
     }
 }
 
@@ -139,7 +148,6 @@ private struct DirectoryView: View {
     @State private var search = ""
     @State private var loaded = false
 
-    // sheets / alerts
     @State private var renaming: FSItem?
     @State private var renameText = ""
     @State private var newFolder = false
@@ -147,13 +155,13 @@ private struct DirectoryView: View {
     @State private var pendingDelete: FSItem?
     @State private var shareURL: URL?
 
-    private let shortcuts: [(String, String, String)] = [
-        ("Root", "/", "externaldrive.fill"),
-        ("var", "/var", "shippingbox.fill"),
-        ("Apps", "/var/containers/Bundle/Application", "app.badge.fill"),
-        ("Mobile", "/var/mobile", "person.crop.circle.fill"),
-        ("Documents", "/var/mobile/Documents", "doc.on.doc.fill"),
-        ("tmp", "/tmp", "clock.arrow.circlepath")
+    private let shortcuts: [(String, String, String, Color)] = [
+        ("Root", "/", "externaldrive.fill", .purple),
+        ("var", "/var", "shippingbox.fill", .blue),
+        ("Apps", "/var/containers/Bundle/Application", "app.badge.fill", .green),
+        ("Mobile", "/var/mobile", "person.crop.circle.fill", .orange),
+        ("Docs", "/var/mobile/Documents", "doc.on.doc.fill", .teal),
+        ("tmp", "/tmp", "clock.arrow.circlepath", .pink)
     ]
 
     var filtered: [FSItem] {
@@ -162,60 +170,43 @@ private struct DirectoryView: View {
     }
 
     var body: some View {
-        List {
-            if isRoot {
-                Section("Shortcuts") {
-                    ScrollView(.horizontal, showsIndicators: false) {
-                        HStack(spacing: 12) {
-                            ForEach(shortcuts, id: \.1) { sc in
-                                NavigationLink {
-                                    DirectoryView(path: sc.1, title: sc.0).environmentObject(mgr)
-                                } label: {
-                                    VStack(spacing: 6) {
-                                        Image(systemName: sc.2)
-                                            .font(.title3)
-                                            .frame(width: 46, height: 46)
-                                            .background(Color.purple.opacity(0.18))
-                                            .foregroundColor(.purple)
-                                            .clipShape(RoundedRectangle(cornerRadius: 12, style: .continuous))
-                                        Text(sc.0).font(.caption2).foregroundColor(.secondary)
-                                    }
-                                }
-                                .buttonStyle(.plain)
-                            }
-                        }
-                        .padding(.vertical, 4)
-                    }
-                    .listRowInsets(EdgeInsets(top: 6, leading: 12, bottom: 6, trailing: 12))
-                }
-            }
+        ScrollView {
+            LazyVStack(spacing: 10) {
+                if isRoot { shortcutsStrip }
 
-            Section {
+                pathBar
+
                 if filtered.isEmpty {
-                    Text(loaded ? (search.isEmpty ? "Empty folder" : "No matches")
-                                : "Loading…")
-                        .font(.caption).foregroundColor(.secondary)
+                    emptyState
                 } else {
                     ForEach(filtered) { item in
-                        row(item)
+                        rowCard(item)
                     }
                 }
-            } header: {
-                HStack {
-                    Text(pathBreadcrumb).lineLimit(1).truncationMode(.head)
-                    Spacer()
-                    if !items.isEmpty { Text("\(items.count)") }
-                }
-                .font(.caption2)
             }
+            .padding(.horizontal, 14)
+            .padding(.top, 6)
+            .padding(.bottom, 32)
         }
-        .listStyle(.insetGrouped)
-        .searchable(text: $search, prompt: "Search this folder")
+        .background(Pal.bg.ignoresSafeArea())
+        .scrollDismissesKeyboard(.immediately)
+        .searchable(text: $search, placement: .navigationBarDrawer(displayMode: .always),
+                    prompt: "Search this folder")
         .refreshable { reload() }
         .navigationTitle(title)
         .navigationBarTitleDisplayMode(isRoot ? .large : .inline)
         .toolbar {
-            ToolbarItem(placement: .topBarTrailing) {
+            if isRoot {
+                ToolbarItem(placement: .navigationBarLeading) { rootStatusChip }
+                ToolbarItem(placement: .navigationBarTrailing) {
+                    NavigationLink {
+                        AppDecryptView().environmentObject(mgr)
+                    } label: {
+                        Image(systemName: "lock.open.fill")
+                    }
+                }
+            }
+            ToolbarItem(placement: .navigationBarTrailing) {
                 Button { newFolderName = ""; newFolder = true } label: {
                     Image(systemName: "folder.badge.plus")
                 }
@@ -247,86 +238,145 @@ private struct DirectoryView: View {
         }
     }
 
-    // MARK: Row
+    // MARK: Pieces
+
+    private var shortcutsStrip: some View {
+        ScrollView(.horizontal, showsIndicators: false) {
+            HStack(spacing: 10) {
+                ForEach(shortcuts, id: \.1) { sc in
+                    NavigationLink {
+                        DirectoryView(path: sc.1, title: sc.0).environmentObject(mgr)
+                    } label: {
+                        VStack(spacing: 7) {
+                            Image(systemName: sc.2)
+                                .font(.system(size: 19))
+                                .foregroundColor(sc.3)
+                                .frame(width: 52, height: 52)
+                                .background(sc.3.opacity(0.16))
+                                .clipShape(RoundedRectangle(cornerRadius: 14, style: .continuous))
+                            Text(sc.0).font(.caption2).foregroundColor(.gray)
+                        }
+                    }
+                    .buttonStyle(.plain)
+                }
+            }
+            .padding(.vertical, 4)
+        }
+    }
+
+    private var pathBar: some View {
+        HStack(spacing: 8) {
+            Image(systemName: "folder")
+                .font(.caption2).foregroundColor(Pal.accent)
+            Text(path).font(.system(.caption, design: .monospaced))
+                .foregroundColor(.gray).lineLimit(1).truncationMode(.head)
+            Spacer()
+            if !items.isEmpty {
+                Text("\(items.count)")
+                    .font(.caption2).foregroundColor(.gray)
+                    .padding(.horizontal, 8).padding(.vertical, 3)
+                    .background(Capsule().fill(Pal.cardHi))
+            }
+        }
+        .padding(.horizontal, 12).padding(.vertical, 9)
+        .background(RoundedRectangle(cornerRadius: 12, style: .continuous).fill(Pal.card))
+    }
+
+    private var emptyState: some View {
+        VStack(spacing: 10) {
+            Image(systemName: loaded ? (search.isEmpty ? "folder" : "magnifyingglass") : "hourglass")
+                .font(.system(size: 30)).foregroundColor(.gray.opacity(0.5))
+            Text(loaded ? (search.isEmpty ? "Empty folder" : "No matches") : "Loading…")
+                .font(.footnote).foregroundColor(.gray)
+        }
+        .frame(maxWidth: .infinity).padding(.vertical, 50)
+    }
 
     @ViewBuilder
-    private func row(_ item: FSItem) -> some View {
+    private func rowCard(_ item: FSItem) -> some View {
         Group {
             if item.isDir {
                 NavigationLink {
                     DirectoryView(path: item.path, title: item.name).environmentObject(mgr)
-                } label: { rowLabel(item) }
+                } label: { rowContent(item) }
             } else {
                 NavigationLink {
                     FileDetailView(item: item).environmentObject(mgr)
-                } label: { rowLabel(item) }
+                } label: { rowContent(item) }
             }
         }
+        .buttonStyle(.plain)
         .contextMenu {
             if !item.isDir {
                 Button { shareURL = URL(fileURLWithPath: item.path) } label: {
                     Label("Share", systemImage: "square.and.arrow.up")
                 }
             }
-            Button {
-                UIPasteboard.general.string = item.path
-            } label: { Label("Copy Path", systemImage: "doc.on.clipboard") }
-            Button {
-                renameText = item.name; renaming = item
-            } label: { Label("Rename", systemImage: "pencil") }
+            Button { UIPasteboard.general.string = item.path } label: {
+                Label("Copy Path", systemImage: "doc.on.clipboard")
+            }
+            Button { renameText = item.name; renaming = item } label: {
+                Label("Rename", systemImage: "pencil")
+            }
             Button(role: .destructive) { pendingDelete = item } label: {
                 Label("Delete", systemImage: "trash")
-            }
-        }
-        .swipeActions(edge: .trailing, allowsFullSwipe: false) {
-            Button(role: .destructive) { pendingDelete = item } label: {
-                Label("Delete", systemImage: "trash")
-            }
-            if !item.isDir {
-                Button { shareURL = URL(fileURLWithPath: item.path) } label: {
-                    Label("Share", systemImage: "square.and.arrow.up")
-                }.tint(.purple)
             }
         }
     }
 
-    @ViewBuilder
-    private func rowLabel(_ item: FSItem) -> some View {
-        HStack(spacing: 12) {
+    private func rowContent(_ item: FSItem) -> some View {
+        HStack(spacing: 13) {
             Image(systemName: item.kind.symbol)
-                .font(.system(size: 17))
+                .font(.system(size: 18))
                 .foregroundColor(item.kind.tint)
-                .frame(width: 38, height: 38)
-                .background(item.kind.tint.opacity(0.15))
-                .clipShape(RoundedRectangle(cornerRadius: 9, style: .continuous))
+                .frame(width: 44, height: 44)
+                .background(item.kind.tint.opacity(0.16))
+                .clipShape(RoundedRectangle(cornerRadius: 11, style: .continuous))
                 .overlay(alignment: .bottomTrailing) {
                     if item.symlink {
                         Image(systemName: "arrowshape.turn.up.right.fill")
-                            .font(.system(size: 8))
-                            .foregroundColor(.white)
-                            .padding(2)
-                            .background(Circle().fill(Color.black.opacity(0.6)))
-                            .offset(x: 2, y: 2)
+                            .font(.system(size: 8)).foregroundColor(.white)
+                            .padding(3).background(Circle().fill(Color.black.opacity(0.7)))
+                            .offset(x: 3, y: 3)
                     }
                 }
-            VStack(alignment: .leading, spacing: 2) {
-                Text(item.name).font(.body).lineLimit(1).truncationMode(.middle)
-                Text(subtitle(item)).font(.caption2).foregroundColor(.secondary)
+            VStack(alignment: .leading, spacing: 3) {
+                Text(item.name).font(.body).foregroundColor(.white)
+                    .lineLimit(1).truncationMode(.middle)
+                Text(subtitle(item)).font(.caption2).foregroundColor(.gray)
             }
+            Spacer(minLength: 6)
+            Image(systemName: item.isDir ? "chevron.right" : "ellipsis")
+                .font(.caption).foregroundColor(.gray.opacity(0.5))
         }
-        .padding(.vertical, 2)
+        .padding(11)
+        .background(RoundedRectangle(cornerRadius: 14, style: .continuous).fill(Pal.card)
+            .overlay(RoundedRectangle(cornerRadius: 14, style: .continuous).strokeBorder(Pal.stroke, lineWidth: 1)))
+        .contentShape(Rectangle())
+    }
+
+    private var rootStatusChip: some View {
+        let (text, color, icon): (String, Color, String) = {
+            if mgr.sbxready { return ("root", .green, "checkmark.shield.fill") }
+            if mgr.dsrunning || mgr.vfsrunning || mgr.sbxrunning { return ("rooting…", .orange, "hourglass") }
+            if mgr.dsfailed || mgr.sbxfailed { return ("no root", .red, "xmark.shield.fill") }
+            return ("idle", .gray, "shield")
+        }()
+        return HStack(spacing: 5) {
+            Image(systemName: icon).font(.caption2)
+            Text(text).font(.caption2.weight(.semibold))
+        }
+        .foregroundColor(color)
+        .padding(.horizontal, 9).padding(.vertical, 5)
+        .background(Capsule().fill(color.opacity(0.15)))
     }
 
     private func subtitle(_ item: FSItem) -> String {
-        if item.isDir {
-            return FS.dateString(item.modified).isEmpty ? "Folder" : "Folder · \(FS.dateString(item.modified))"
-        }
-        let s = FS.sizeString(item.size)
         let d = FS.dateString(item.modified)
+        if item.isDir { return d.isEmpty ? "Folder" : "Folder · \(d)" }
+        let s = FS.sizeString(item.size)
         return d.isEmpty ? s : "\(s) · \(d)"
     }
-
-    private var pathBreadcrumb: String { path }
 
     // MARK: Actions
 
@@ -339,8 +389,7 @@ private struct DirectoryView: View {
         let name = newFolderName.trimmingCharacters(in: .whitespacesAndNewlines)
         guard !name.isEmpty else { return }
         let dest = (path as NSString).appendingPathComponent(name)
-        try? FileManager.default.createDirectory(atPath: dest,
-                                                 withIntermediateDirectories: false)
+        try? FileManager.default.createDirectory(atPath: dest, withIntermediateDirectories: false)
         reload()
     }
 
@@ -376,77 +425,71 @@ private struct FileDetailView: View {
     var body: some View {
         ScrollView {
             VStack(alignment: .leading, spacing: 16) {
-                // header
                 HStack(spacing: 14) {
                     Image(systemName: item.kind.symbol)
-                        .font(.system(size: 26))
-                        .foregroundColor(item.kind.tint)
-                        .frame(width: 56, height: 56)
-                        .background(item.kind.tint.opacity(0.15))
-                        .clipShape(RoundedRectangle(cornerRadius: 14, style: .continuous))
+                        .font(.system(size: 26)).foregroundColor(item.kind.tint)
+                        .frame(width: 58, height: 58)
+                        .background(item.kind.tint.opacity(0.16))
+                        .clipShape(RoundedRectangle(cornerRadius: 15, style: .continuous))
                     VStack(alignment: .leading, spacing: 3) {
-                        Text(item.name).font(.headline).lineLimit(2)
-                        Text(FS.sizeString(item.size)).font(.caption).foregroundColor(.secondary)
+                        Text(item.name).font(.headline).foregroundColor(.white).lineLimit(2)
+                        Text(FS.sizeString(item.size)).font(.caption).foregroundColor(.gray)
                     }
                     Spacer()
                 }
 
-                // info card
                 VStack(spacing: 0) {
                     infoRow("Path", item.path, mono: true)
-                    Divider().opacity(0.3)
+                    Divider().overlay(Pal.stroke)
                     infoRow("Modified", FS.dateString(item.modified).isEmpty ? "—" : FS.dateString(item.modified))
-                    Divider().opacity(0.3)
+                    Divider().overlay(Pal.stroke)
                     infoRow("Type", (item.path as NSString).pathExtension.isEmpty
                             ? "—" : (item.path as NSString).pathExtension.uppercased())
                 }
-                .padding(12)
-                .background(Color.secondary.opacity(0.1))
-                .clipShape(RoundedRectangle(cornerRadius: 12, style: .continuous))
+                .padding(13)
+                .background(RoundedRectangle(cornerRadius: 14, style: .continuous).fill(Pal.card))
 
                 Button { showShare = true } label: {
                     Label("Share", systemImage: "square.and.arrow.up")
                         .frame(maxWidth: .infinity).padding()
-                        .background(Color.purple).foregroundColor(.white)
-                        .clipShape(RoundedRectangle(cornerRadius: 12, style: .continuous))
+                        .background(Pal.accent).foregroundColor(.white)
+                        .clipShape(RoundedRectangle(cornerRadius: 14, style: .continuous))
                 }
                 .sheet(isPresented: $showShare) {
                     ShareSheet(url: URL(fileURLWithPath: item.path))
                 }
 
-                // preview
                 if let image {
-                    Text("Preview").font(.caption).foregroundColor(.secondary)
-                    Image(uiImage: image)
-                        .resizable().scaledToFit()
+                    Text("PREVIEW").font(.caption2).foregroundColor(.gray)
+                    Image(uiImage: image).resizable().scaledToFit()
                         .frame(maxWidth: .infinity)
-                        .clipShape(RoundedRectangle(cornerRadius: 12, style: .continuous))
+                        .clipShape(RoundedRectangle(cornerRadius: 14, style: .continuous))
                 } else if let textBody {
-                    Text("Preview").font(.caption).foregroundColor(.secondary)
+                    Text("PREVIEW").font(.caption2).foregroundColor(.gray)
                     Text(textBody)
-                        .font(.system(.caption2, design: .monospaced))
+                        .font(.system(.caption2, design: .monospaced)).foregroundColor(.white.opacity(0.85))
                         .frame(maxWidth: .infinity, alignment: .leading)
-                        .padding(10)
-                        .background(Color.secondary.opacity(0.1))
-                        .clipShape(RoundedRectangle(cornerRadius: 10, style: .continuous))
+                        .padding(11)
+                        .background(RoundedRectangle(cornerRadius: 12, style: .continuous).fill(Pal.card))
                 } else if tooBig {
-                    Text("No inline preview (file is large or binary). Use Share to open it elsewhere.")
-                        .font(.caption).foregroundColor(.secondary)
+                    Text("No inline preview (large or binary file). Use Share to open it elsewhere.")
+                        .font(.caption).foregroundColor(.gray)
                 }
             }
             .padding()
         }
+        .background(Pal.bg.ignoresSafeArea())
         .navigationTitle(item.name)
         .navigationBarTitleDisplayMode(.inline)
         .onAppear(perform: loadPreview)
     }
 
-    @ViewBuilder
     private func infoRow(_ label: String, _ value: String, mono: Bool = false) -> some View {
         HStack(alignment: .top) {
-            Text(label).font(.caption).foregroundColor(.secondary).frame(width: 72, alignment: .leading)
+            Text(label).font(.caption).foregroundColor(.gray).frame(width: 72, alignment: .leading)
             Text(value)
                 .font(mono ? .system(.caption2, design: .monospaced) : .caption)
+                .foregroundColor(.white.opacity(0.9))
                 .frame(maxWidth: .infinity, alignment: .leading)
                 .textSelection(.enabled)
         }
@@ -454,19 +497,16 @@ private struct FileDetailView: View {
     }
 
     private func loadPreview() {
-        // limit inline preview to keep memory sane
         let limit: Int64 = 2_000_000
         if item.kind == .image, item.size < 20_000_000,
            let img = UIImage(contentsOfFile: item.path) {
-            image = img
-            return
+            image = img; return
         }
         if (item.kind == .text || item.kind == .code || item.kind == .plist),
            item.size < limit,
            let data = FileManager.default.contents(atPath: item.path),
            let str = String(data: data, encoding: .utf8) {
-            textBody = str
-            return
+            textBody = str; return
         }
         tooBig = true
     }
