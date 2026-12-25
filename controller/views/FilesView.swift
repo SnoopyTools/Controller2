@@ -76,7 +76,7 @@ private struct FSItem: Identifiable {
 // MARK: - Listing helpers
 
 private enum FS {
-    static func list(_ dir: String) -> [FSItem] {
+    static func list(_ dir: String, resolveNames: Bool = true) -> [FSItem] {
         let fm = FileManager.default
         guard let names = try? fm.contentsOfDirectory(atPath: dir) else { return [] }
         var items: [FSItem] = []
@@ -89,7 +89,7 @@ private enum FS {
             let mod = attrs?[.modificationDate] as? Date
             let isSym = (attrs?[.type] as? FileAttributeType) == .typeSymbolicLink
             let isDir = isDirObjC.boolValue
-            let display = (isDir && isUUID(name)) ? resolveAppName(full) : nil
+            let display = (resolveNames && isDir && isUUID(name)) ? resolveAppName(full) : nil
             items.append(FSItem(id: full, name: name, path: full,
                                 isDir: isDir, size: size, modified: mod,
                                 kind: FileKind.of(path: full, isDir: isDir),
@@ -124,9 +124,39 @@ private enum FS {
         let meta = dir + "/.com.apple.mobile_container_manager.metadata.plist"
         if let d = NSDictionary(contentsOfFile: meta),
            let bid = d["MCMMetadataIdentifier"] as? String, !bid.isEmpty {
-            return bid
+            // Prefer a friendly name from the matching bundle; fall back to the id.
+            return bundleDisplayName(forBundleID: bid) ?? bid
         }
         return nil
+    }
+
+    // Bundle-id -> display-name map, built once by scanning the app bundles.
+    private static let cacheLock = NSLock()
+    private static var bundleNames: [String: String]?
+
+    static func bundleDisplayName(forBundleID bid: String) -> String? {
+        cacheLock.lock(); defer { cacheLock.unlock() }
+        if bundleNames == nil { bundleNames = scanBundleNames() }
+        return bundleNames?[bid]
+    }
+
+    private static func scanBundleNames() -> [String: String] {
+        var map: [String: String] = [:]
+        let fm = FileManager.default
+        let root = "/var/containers/Bundle/Application"
+        guard let uuids = try? fm.contentsOfDirectory(atPath: root) else { return map }
+        for u in uuids {
+            let dir = root + "/" + u
+            guard let kids = try? fm.contentsOfDirectory(atPath: dir),
+                  let app = kids.first(where: { ($0 as NSString).pathExtension == "app" }),
+                  let d = NSDictionary(contentsOfFile: dir + "/" + app + "/Info.plist"),
+                  let bid = d["CFBundleIdentifier"] as? String else { continue }
+            let name = (d["CFBundleDisplayName"] as? String)
+                ?? (d["CFBundleName"] as? String)
+                ?? (app as NSString).deletingPathExtension
+            map[bid] = name
+        }
+        return map
     }
 
     static func sizeString(_ bytes: Int64) -> String {
@@ -156,13 +186,14 @@ private enum Pal {
 
 struct FilesView: View {
     @EnvironmentObject private var mgr: controllermgr
+    @AppStorage("accentTheme") private var accentRaw = "purple"
 
     var body: some View {
         NavigationStack {
-            DirectoryView(path: "/", title: "Files", isRoot: true)
+            DirectoryView(path: "/", title: "iFilez", isRoot: true)
                 .environmentObject(mgr)
         }
-        .tint(Pal.accent)
+        .tint(AccentTheme.color(for: accentRaw))
     }
 }
 
@@ -184,6 +215,11 @@ private struct DirectoryView: View {
     @State private var newFolderName = ""
     @State private var pendingDelete: FSItem?
     @State private var shareURL: URL?
+    @State private var showSettings = false
+
+    @AppStorage("accentTheme") private var accentRaw = "purple"
+    @AppStorage("resolveAppNames") private var resolveAppNames = true
+    private var accent: Color { AccentTheme.color(for: accentRaw) }
 
     private let shortcuts: [(String, String, String, Color)] = [
         ("Root", "/", "externaldrive.fill", .purple),
@@ -230,6 +266,11 @@ private struct DirectoryView: View {
         .navigationBarTitleDisplayMode(isRoot ? .large : .inline)
         .toolbar {
             if isRoot {
+                ToolbarItem(placement: .navigationBarLeading) {
+                    Button { showSettings = true } label: {
+                        Image(systemName: "gearshape.fill")
+                    }
+                }
                 ToolbarItem(placement: .navigationBarLeading) { rootStatusChip }
                 ToolbarItem(placement: .navigationBarTrailing) {
                     NavigationLink {
@@ -245,6 +286,10 @@ private struct DirectoryView: View {
                 }
             }
         }
+        .sheet(isPresented: $showSettings) {
+            AppSettingsView().environmentObject(mgr)
+        }
+        .onChange(of: resolveAppNames) { _, _ in reload() }
         .onAppear { if !loaded { reload() } }
         .alert("New Folder", isPresented: $newFolder) {
             TextField("Name", text: $newFolderName)
@@ -300,7 +345,7 @@ private struct DirectoryView: View {
     private var pathBar: some View {
         HStack(spacing: 8) {
             Image(systemName: "folder")
-                .font(.caption2).foregroundColor(Pal.accent)
+                .font(.caption2).foregroundColor(accent)
             Text(path).font(.system(.caption, design: .monospaced))
                 .foregroundColor(.gray).lineLimit(1).truncationMode(.head)
             Spacer()
@@ -360,7 +405,7 @@ private struct DirectoryView: View {
     private func rowContent(_ item: FSItem) -> some View {
         let isApp = item.display != nil
         let sym = isApp ? "app.badge.fill" : item.kind.symbol
-        let tint = isApp ? Color.purple : item.kind.tint
+        let tint = isApp ? accent : item.kind.tint
         return HStack(spacing: 13) {
             Image(systemName: sym)
                 .font(.system(size: 18))
@@ -421,8 +466,9 @@ private struct DirectoryView: View {
 
     private func reload() {
         let p = path
+        let resolve = resolveAppNames
         DispatchQueue.global(qos: .userInitiated).async {
-            let result = FS.list(p)
+            let result = FS.list(p, resolveNames: resolve)
             DispatchQueue.main.async {
                 items = result
                 loaded = true
@@ -462,6 +508,9 @@ private struct FileDetailView: View {
     @EnvironmentObject private var mgr: controllermgr
     let item: FSItem
 
+    @AppStorage("accentTheme") private var accentRaw = "purple"
+    private var accent: Color { AccentTheme.color(for: accentRaw) }
+
     @State private var showShare = false
     @State private var textBody: String?
     @State private var image: UIImage?
@@ -497,7 +546,7 @@ private struct FileDetailView: View {
                 Button { showShare = true } label: {
                     Label("Share", systemImage: "square.and.arrow.up")
                         .frame(maxWidth: .infinity).padding()
-                        .background(Pal.accent).foregroundColor(.white)
+                        .background(accent).foregroundColor(.white)
                         .clipShape(RoundedRectangle(cornerRadius: 14, style: .continuous))
                 }
                 .sheet(isPresented: $showShare) {

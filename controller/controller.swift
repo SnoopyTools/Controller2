@@ -69,9 +69,13 @@ struct controller: App {
                         // Auto-run the exploit chain on launch (exploit → VFS →
                         // sandbox escape). Self-root is granted by ContentView
                         // once the sandbox escape lands. Replaces the old manual
-                        // Home/Root buttons.
-                        globallogger.log("[AUTOBOOT] Auto-running exploit + self root…")
-                        mgr.runExploit()
+                        // Home/Root buttons. Can be disabled in Settings.
+                        if UserDefaults.standard.object(forKey: "autoExploit") as? Bool ?? true {
+                            globallogger.log("[AUTOBOOT] Auto-running exploit + self root…")
+                            mgr.runExploit()
+                        } else {
+                            globallogger.log("[AUTOBOOT] Skipped — disabled in Settings")
+                        }
                     } else {
                         globallogger.log("[WARN] Skipping offsets init — device/iOS not supported")
                     }

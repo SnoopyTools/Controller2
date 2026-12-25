@@ -42,6 +42,7 @@ final class controllermgr: ObservableObject {
 
     // MARK: - Sandbox state
     @Published var sbxready: Bool = false
+    @Published var selfRooted: Bool = false
     @Published var sbxattempted: Bool = false
     @Published var sbxfailed: Bool = false
     @Published var sbxrunning: Bool = false
@@ -431,7 +432,9 @@ final class controllermgr: ObservableObject {
                 } else {
                     globallogger.log(result == 0 ? "[OK] Granted root to self (getuid=0)" : "[ERROR] Failed to grant self root: \(result)")
                 }
-                completion(result == 0 || pac)
+                let ok = result == 0 || pac
+                if ok { self.selfRooted = true }
+                completion(ok)
             }
         }
     }
@@ -445,6 +448,7 @@ final class controllermgr: ObservableObject {
                 // On arm64e nothing was swapped — revoke is always a no-op, treat as success.
                 let ok = result == 0 || result == -99 || result == -20
                 globallogger.log(ok ? "[OK] Revoked root from self" : "[ERROR] Failed to revoke self root: \(result)")
+                if ok { self.selfRooted = false }
                 completion(ok)
             }
         }
