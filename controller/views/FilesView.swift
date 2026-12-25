@@ -70,6 +70,7 @@ private struct FSItem: Identifiable {
     let modified: Date?
     let kind: FileKind
     let symlink: Bool
+    var display: String? = nil   // resolved app name for UUID containers
 }
 
 // MARK: - Listing helpers
@@ -88,15 +89,44 @@ private enum FS {
             let mod = attrs?[.modificationDate] as? Date
             let isSym = (attrs?[.type] as? FileAttributeType) == .typeSymbolicLink
             let isDir = isDirObjC.boolValue
+            let display = (isDir && isUUID(name)) ? resolveAppName(full) : nil
             items.append(FSItem(id: full, name: name, path: full,
                                 isDir: isDir, size: size, modified: mod,
                                 kind: FileKind.of(path: full, isDir: isDir),
-                                symlink: isSym))
+                                symlink: isSym, display: display))
         }
         return items.sorted {
             if $0.isDir != $1.isDir { return $0.isDir && !$1.isDir }
-            return $0.name.localizedCaseInsensitiveCompare($1.name) == .orderedAscending
+            let a = $0.display ?? $0.name, b = $1.display ?? $1.name
+            return a.localizedCaseInsensitiveCompare(b) == .orderedAscending
         }
+    }
+
+    /// 8-4-4-4-12 hex, i.e. an app/data container folder name.
+    static func isUUID(_ s: String) -> Bool {
+        s.count == 36 && UUID(uuidString: s) != nil
+    }
+
+    /// Resolve a UUID container folder to a human-readable app name.
+    /// Bundle container -> the .app's CFBundleDisplayName/CFBundleName.
+    /// Data container  -> the bundle id from the container metadata plist.
+    static func resolveAppName(_ dir: String) -> String? {
+        let fm = FileManager.default
+        if let kids = try? fm.contentsOfDirectory(atPath: dir),
+           let app = kids.first(where: { ($0 as NSString).pathExtension == "app" }) {
+            let info = dir + "/" + app + "/Info.plist"
+            if let d = NSDictionary(contentsOfFile: info) {
+                if let n = d["CFBundleDisplayName"] as? String, !n.isEmpty { return n }
+                if let n = d["CFBundleName"] as? String, !n.isEmpty { return n }
+            }
+            return (app as NSString).deletingPathExtension
+        }
+        let meta = dir + "/.com.apple.mobile_container_manager.metadata.plist"
+        if let d = NSDictionary(contentsOfFile: meta),
+           let bid = d["MCMMetadataIdentifier"] as? String, !bid.isEmpty {
+            return bid
+        }
+        return nil
     }
 
     static func sizeString(_ bytes: Int64) -> String {
@@ -166,7 +196,10 @@ private struct DirectoryView: View {
 
     var filtered: [FSItem] {
         guard !search.isEmpty else { return items }
-        return items.filter { $0.name.localizedCaseInsensitiveContains(search) }
+        return items.filter {
+            $0.name.localizedCaseInsensitiveContains(search) ||
+            ($0.display?.localizedCaseInsensitiveContains(search) ?? false)
+        }
     }
 
     var body: some View {
@@ -325,12 +358,15 @@ private struct DirectoryView: View {
     }
 
     private func rowContent(_ item: FSItem) -> some View {
-        HStack(spacing: 13) {
-            Image(systemName: item.kind.symbol)
+        let isApp = item.display != nil
+        let sym = isApp ? "app.badge.fill" : item.kind.symbol
+        let tint = isApp ? Color.purple : item.kind.tint
+        return HStack(spacing: 13) {
+            Image(systemName: sym)
                 .font(.system(size: 18))
-                .foregroundColor(item.kind.tint)
+                .foregroundColor(tint)
                 .frame(width: 44, height: 44)
-                .background(item.kind.tint.opacity(0.16))
+                .background(tint.opacity(0.16))
                 .clipShape(RoundedRectangle(cornerRadius: 11, style: .continuous))
                 .overlay(alignment: .bottomTrailing) {
                     if item.symlink {
@@ -341,9 +377,10 @@ private struct DirectoryView: View {
                     }
                 }
             VStack(alignment: .leading, spacing: 3) {
-                Text(item.name).font(.body).foregroundColor(.white)
+                Text(item.display ?? item.name).font(.body).foregroundColor(.white)
                     .lineLimit(1).truncationMode(.middle)
                 Text(subtitle(item)).font(.caption2).foregroundColor(.gray)
+                    .lineLimit(1).truncationMode(.middle)
             }
             Spacer(minLength: 6)
             Image(systemName: item.isDir ? "chevron.right" : "ellipsis")
@@ -372,6 +409,8 @@ private struct DirectoryView: View {
     }
 
     private func subtitle(_ item: FSItem) -> String {
+        // For a resolved app/data container, show the UUID so it's still identifiable.
+        if item.display != nil { return item.name }
         let d = FS.dateString(item.modified)
         if item.isDir { return d.isEmpty ? "Folder" : "Folder · \(d)" }
         let s = FS.sizeString(item.size)
@@ -381,8 +420,14 @@ private struct DirectoryView: View {
     // MARK: Actions
 
     private func reload() {
-        items = FS.list(path)
-        loaded = true
+        let p = path
+        DispatchQueue.global(qos: .userInitiated).async {
+            let result = FS.list(p)
+            DispatchQueue.main.async {
+                items = result
+                loaded = true
+            }
+        }
     }
 
     private func createFolder() {
