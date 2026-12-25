@@ -21,6 +21,8 @@ struct DecryptApp: Identifiable {
 
 struct AppDecryptView: View {
     @EnvironmentObject private var mgr: controllermgr
+    @Environment(\.dismiss) private var dismiss
+    var onOpenPath: ((String) -> Void)? = nil
     @State private var apps: [DecryptApp] = []
     @State private var search = ""
 
@@ -35,46 +37,51 @@ struct AppDecryptView: View {
     var ready: Bool { mgr.dsready && mgr.sbxready }
 
     var body: some View {
-        List {
-            if !ready {
-                Section {
-                    VStack(alignment: .leading, spacing: 4) {
-                        Text("Not ready").font(.headline)
-                        Text(!mgr.dsready
-                             ? "Run the kernel exploit first."
-                             : "Run the sandbox escape first (Root tab).")
-                            .font(.caption).foregroundColor(.secondary)
-                    }.padding(.vertical, 4)
-                }
-            }
-            if filtered.isEmpty {
-                Section {
-                    Text(ready ? "No apps found. Pull down to refresh." : "Waiting…")
-                        .font(.caption).foregroundColor(.secondary)
-                }
-            } else {
-                Section {
-                    ForEach(filtered) { app in
-                        NavigationLink {
-                            AppDecryptDetailView(app: app).environmentObject(mgr)
-                        } label: {
-                            VStack(alignment: .leading, spacing: 2) {
-                                Text(app.name).font(.body)
-                                Text(app.bundleID).font(.caption).foregroundColor(.secondary)
-                            }
-                        }
-                        .disabled(!ready)
+        NavigationStack {
+            List {
+                if !ready {
+                    Section {
+                        VStack(alignment: .leading, spacing: 4) {
+                            Text("Not ready").font(.headline)
+                            Text(!mgr.dsready
+                                 ? "Run the exploit first (Settings → Run exploit now)."
+                                 : "Sandbox escape not ready yet.")
+                                .font(.caption).foregroundColor(.secondary)
+                        }.padding(.vertical, 4)
                     }
-                } header: {
-                    Text("\(filtered.count) apps")
+                }
+                if filtered.isEmpty {
+                    Section {
+                        Text(ready ? "No apps found. Pull down to refresh." : "Waiting…")
+                            .font(.caption).foregroundColor(.secondary)
+                    }
+                } else {
+                    Section {
+                        ForEach(filtered) { app in
+                            NavigationLink {
+                                AppDecryptDetailView(app: app, onOpenPath: onOpenPath).environmentObject(mgr)
+                            } label: {
+                                VStack(alignment: .leading, spacing: 2) {
+                                    Text(app.name).font(.body)
+                                    Text(app.bundleID).font(.caption).foregroundColor(.secondary)
+                                }
+                            }
+                            .disabled(!ready)
+                        }
+                    } header: {
+                        Text("\(filtered.count) apps")
+                    }
                 }
             }
+            .searchable(text: $search, prompt: "Search name or bundle ID")
+            .refreshable { load() }
+            .navigationTitle("App Decrypt")
+            .navigationBarTitleDisplayMode(.large)
+            .toolbar {
+                ToolbarItem(placement: .navigationBarLeading) { Button("Done") { dismiss() } }
+            }
+            .onAppear(perform: load)
         }
-        .searchable(text: $search, prompt: "Search name or bundle ID")
-        .refreshable { load() }
-        .navigationTitle("App Decrypt")
-        .navigationBarTitleDisplayMode(.large)
-        .onAppear(perform: load)
     }
 
     func load() {
@@ -92,6 +99,7 @@ struct AppDecryptView: View {
 struct AppDecryptDetailView: View {
     @EnvironmentObject private var mgr: controllermgr
     let app: DecryptApp
+    var onOpenPath: ((String) -> Void)? = nil
 
     @State private var running = false
     @State private var pending = false
@@ -107,6 +115,16 @@ struct AppDecryptDetailView: View {
                 VStack(alignment: .leading, spacing: 4) {
                     Text(app.name).font(.title2.bold())
                     Text(app.bundleID).font(.caption).foregroundColor(.secondary)
+                }
+
+                if onOpenPath != nil {
+                    Button {
+                        onOpenPath?(app.path)
+                    } label: {
+                        Label("Open folder in Files", systemImage: "folder")
+                            .frame(maxWidth: .infinity).padding()
+                            .background(Color.secondary.opacity(0.2)).cornerRadius(12)
+                    }
                 }
 
                 Button(action: start) {
@@ -168,7 +186,7 @@ struct AppDecryptDetailView: View {
 
     func start() {
         guard mgr.dsready else { append("Run the kernel exploit first."); return }
-        guard mgr.sbxready else { append("Run the sandbox escape first (Root tab)."); return }
+        guard mgr.sbxready else { append("Sandbox escape not ready yet."); return }
         running = true
         logText = ""
         fraction = 0

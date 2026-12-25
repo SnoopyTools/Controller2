@@ -43,6 +43,7 @@ struct AppSettingsView: View {
     @AppStorage("accentTheme") private var accentRaw = "purple"
     @AppStorage("resolveAppNames") private var resolveAppNames = true
     @AppStorage("autoExploit") private var autoExploit = true
+    @AppStorage("showHidden") private var showHidden = true
 
     private var accent: Color { AccentTheme.color(for: accentRaw) }
 
@@ -90,10 +91,13 @@ struct AppSettingsView: View {
                     Toggle(isOn: $resolveAppNames) {
                         Label("Resolve app names", systemImage: "app.badge.fill")
                     }
+                    Toggle(isOn: $showHidden) {
+                        Label("Show hidden files", systemImage: "eye.fill")
+                    }
                 } header: {
                     Text("Files")
                 } footer: {
-                    Text("Show the real app name for UUID app folders instead of the raw identifier.")
+                    Text("Resolve shows the real app name for UUID folders. Hidden shows dotfiles.")
                 }
 
                 // Appearance
